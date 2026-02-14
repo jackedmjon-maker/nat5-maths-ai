@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { openai } from "../../../lib/openai";
 import { supabaseServer } from "../../../lib/supabaseServer";
+import { supabaseAuthed } from "../../../lib/supabaseAuthed";
 
 export const runtime = "nodejs";
 
@@ -42,6 +43,8 @@ export async function POST(req: Request) {
     const userId = userRes.data?.user?.id;
     if (!userId || userRes.error) return NextResponse.json({ error: "Invalid session" }, { status: 401 });
 
+    const sbUser = supabaseAuthed(token);
+
     // --- Usage limit: learn messages per day ---
     const LEARN_DAILY_LIMIT = 50;
     const todayISO = startOfTodayUTCISO();
@@ -57,15 +60,12 @@ export async function POST(req: Request) {
 
     if (learnCount >= LEARN_DAILY_LIMIT) {
       return NextResponse.json(
-        {
-          error:
-            "Daily limit reached. You have used all your Learn messages for today. Please come back tomorrow.",
-        },
+        { error: "Daily limit reached. You have used all your Learn messages for today. Please come back tomorrow." },
         { status: 429 }
       );
     }
 
-    // 1) Topic
+    // --- Topic title ---
     const topicRes = await supabaseServer
       .from("topics")
       .select("id,title")
@@ -74,11 +74,11 @@ export async function POST(req: Request) {
 
     if (topicRes.error) return NextResponse.json({ error: topicRes.error.message }, { status: 400 });
 
-    // 2) Ensure topic_content exists
+    // --- Ensure topic_content exists ---
     const up = await supabaseServer.from("topic_content").upsert({ topic_id: topicId });
     if (up.error) return NextResponse.json({ error: up.error.message }, { status: 400 });
 
-    // 3) Load admin content (single box + fallback)
+    // --- Load admin content ---
     const contentRes = await supabaseServer
       .from("topic_content")
       .select("content_md, learn_content_md, examples_md, common_mistakes_md")
@@ -87,11 +87,39 @@ export async function POST(req: Request) {
 
     if (contentRes.error) return NextResponse.json({ error: contentRes.error.message }, { status: 400 });
 
+    // Ensure mastery row exists
+    await sbUser.from("topic_mastery").upsert(
+      { user_id: userId, topic_id: topicId },
+      { onConflict: "user_id,topic_id" }
+    );
+
+    // ✅ NEW: bump mastery slightly when a learn session starts
+    const isFirstTurn = history.length === 0;
+    if (isFirstTurn) {
+      const bump = await sbUser.rpc("bump_topic_mastery_on_learn", { p_topic_id: topicId });
+      if (bump.error) console.error("bump_topic_mastery_on_learn error:", bump.error.message);
+    }
+
+    // Read mastery/difficulty after bump
+    const masteryRes = await sbUser
+      .from("topic_mastery")
+      .select("mastery,difficulty")
+      .eq("user_id", userId)
+      .eq("topic_id", topicId)
+      .maybeSingle();
+
+    const mastery = masteryRes.data?.mastery ?? 0;
+    const difficulty = masteryRes.data?.difficulty ?? 1;
+
     const title = topicRes.data.title;
     const content = buildContent(contentRes.data);
 
     const system = `
 You are a National 5 Mathematics tutor helping a student who finds maths very difficult.
+
+Student level:
+- mastery=${mastery}/100
+- difficulty=${difficulty}/5
 
 CRITICAL RULES:
 - VERY simple language.
@@ -104,7 +132,6 @@ CRITICAL RULES:
 - Output plain text.
 `.trim();
 
-    const isFirstTurn = history.length === 0;
     const adminNote = content
       ? content
       : "(No admin notes provided yet. Teach from general Nat 5 knowledge but keep it extremely basic.)";
@@ -112,28 +139,15 @@ CRITICAL RULES:
     const startPrompt = `
 TOPIC: ${title}
 
-ADMIN SOURCE (reference only; DO NOT dump it):
+CONTENT:
 ${adminNote}
-
-TASK:
-Start from absolute basics.
-Give a tiny explanation (1–2 sentences).
-Give one tiny example.
-Ask exactly ONE very easy question.
-Stop and wait.
 `.trim();
 
     const continuePrompt = `
 We are continuing the lesson on: ${title}
 
-ADMIN SOURCE (reference only; DO NOT dump it):
+CONTENT:
 ${adminNote}
-
-TASK:
-Respond to the student's last message.
-If wrong: correct briefly (1–2 sentences) then ask an easier question.
-Ask exactly ONE question.
-Stop and wait.
 `.trim();
 
     const trimmedHistory = history.slice(-12).map((m) => ({
@@ -141,7 +155,6 @@ Stop and wait.
       content: String(m.content ?? "").slice(0, 2000),
     }));
 
-    // Cheapest model
     const ai = await openai.responses.create({
       model: "gpt-5-nano",
       input: [
@@ -151,7 +164,7 @@ Stop and wait.
       ],
     });
 
-    // Progress: increment learn step
+    // Progress: increment learn step (your existing function)
     const prog = await supabaseServer.rpc("increment_learn_step", {
       p_user: userId,
       p_topic: topicId,
@@ -165,7 +178,7 @@ Stop and wait.
     });
     if (log.error) console.error("usage_logs learn insert error:", log.error.message);
 
-    return NextResponse.json({ text: ai.output_text });
+    return NextResponse.json({ text: ai.output_text, mastery, difficulty });
   } catch (e: any) {
     return NextResponse.json({ error: e?.message ?? "Server error" }, { status: 500 });
   }
