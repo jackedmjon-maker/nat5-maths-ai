@@ -29,6 +29,10 @@ export function NeonProgress({
   );
 }
 
+export function clamp(n: number, min = 0, max = 100) {
+  return Math.max(min, Math.min(max, n));
+}
+
 export function DifficultyBadge({ level }: { level: number }) {
   const d = Math.max(1, Math.min(5, Math.round(level || 1)));
   const label =
